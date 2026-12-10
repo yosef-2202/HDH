@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+from __future__ import annotations
 
 from flask import Blueprint, render_template, request, jsonify, session
 import cv2
@@ -19,6 +20,8 @@ from models.session_limiter import (
     get_limiter,
     build_temp_filename,
     cleanup_session_temp_files,
+    protect_temp_file,
+    unprotect_temp_file,
 )
 
 if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
@@ -164,20 +167,20 @@ def start_workers_if_needed():
             target_workers = int(get_setting('realtime_concurrent_jobs', 10) or 10)
         except Exception:
             target_workers = 10
+    target_workers = max(1, min(20, target_workers))
 
     with worker_lock:
         if not workers_started:
             current_workers_count = 0
 
-        if target_workers != current_workers_count:
-            if target_workers > current_workers_count:
-                for i in range(target_workers - current_workers_count):
-                    t = threading.Thread(
-                        target=ai_worker,
-                        name=f"Worker-{current_workers_count + i + 1}",
-                        daemon=True
-                    )
-                    t.start()
+        if target_workers > current_workers_count:
+            for i in range(target_workers - current_workers_count):
+                t = threading.Thread(
+                    target=ai_worker,
+                    name=f"Worker-{current_workers_count + i + 1}",
+                    daemon=True
+                )
+                t.start()
             current_workers_count = target_workers
             workers_started = True
 
@@ -198,6 +201,8 @@ def save_clip_to_temp_sync(frame_list, alert_id, filepath) -> str:
     if not frame_list:
         return ""
 
+    protect_temp_file(filepath)
+    out = None
     try:
         height, width, _ = frame_list[0].shape
         fourcc = cv2.VideoWriter_fourcc(*'VP80')
@@ -205,7 +210,8 @@ def save_clip_to_temp_sync(frame_list, alert_id, filepath) -> str:
         if out.isOpened():
             for f in frame_list:
                 out.write(f)
-            out.release()
+        out.release()
+        out = None
 
         if os.path.exists(filepath) and os.path.getsize(filepath) > 0:
             return f"/static/temp/{alert_id}.webm"
@@ -219,12 +225,24 @@ def save_clip_to_temp_sync(frame_list, alert_id, filepath) -> str:
                 pass
         return f"/static/temp/{alert_id}.jpg"
     except Exception:
+        if out is not None:
+            try:
+                out.release()
+            except Exception:
+                pass
         try:
             jpg_path = os.path.join(TEMP_FOLDER, f"{alert_id}.jpg")
             cv2.imwrite(jpg_path, frame_list[-1])
             return f"/static/temp/{alert_id}.jpg"
         except Exception:
             return ""
+    finally:
+        if out is not None:
+            try:
+                out.release()
+            except Exception:
+                pass
+        unprotect_temp_file(filepath)
 
 
 def infer_behavior_from_description(desc: str) -> str:
@@ -585,7 +603,7 @@ def api_upload_web_frame():
             last_call = clients[client_id]['last_api_call_time']
             is_busy = clients[client_id].get('is_analyzing', False)
 
-            if not is_busy and (current_time - last_call >= 6.0) and not analysis_queue.full():
+            if not is_busy and (current_time - last_call >= 6.0):
                 clients[client_id]['is_analyzing'] = True
                 clients[client_id]['last_api_call_time'] = current_time
                 alert_id, filepath = build_temp_filename('realtime', client_id, '.webm')
@@ -595,8 +613,12 @@ def api_upload_web_frame():
         if frames_to_save and alert_id and filepath:
             try:
                 saved_temp_url = save_clip_to_temp_sync(frames_to_save, alert_id, filepath)
-                # BƯỚC 2: Đẩy vào queue để các luồng Worker gửi lên API
-                analysis_queue.put((client_id, frame_resized.copy(), len(frames_to_save), saved_temp_url))
+                # BƯỚC 2: Đẩy vào queue không chặn để các luồng Worker gửi lên API
+                analysis_queue.put_nowait((client_id, frame_resized.copy(), len(frames_to_save), saved_temp_url))
+            except queue.Full:
+                with clients_lock:
+                    if client_id in clients:
+                        clients[client_id]['is_analyzing'] = False
             except Exception as queue_err:
                 with clients_lock:
                     if client_id in clients:
@@ -612,7 +634,7 @@ def api_upload_web_frame():
 def api_get_logs():
     client_id = str(request.args.get('client_id') or '').strip()
     with clients_lock:
-        logs = clients.get(client_id, {}).get('logs', [])
+        logs = list(clients.get(client_id, {}).get('logs', []))
     return jsonify({"success": True, "logs": logs})
 
 
@@ -705,7 +727,7 @@ def api_config():
         if not model_input or model_input.lower() in DEPRECATED_MODELS or "grok-2" in model_input.lower():
             model_input = DEFAULT_VISION_MODEL
         try:
-            concurrent_jobs = int(data.get('concurrent_jobs', 10) or 10)
+            concurrent_jobs = max(1, min(20, int(data.get('concurrent_jobs', 10) or 10)))
         except Exception:
             concurrent_jobs = 10
 
@@ -715,7 +737,7 @@ def api_config():
             update_setting('realtime_concurrent_jobs', str(concurrent_jobs))
 
         start_workers_if_needed()
-        return jsonify({"success": True, "message": "Đã lưu cấu hình API vào MySQL thành công!"})
+        return jsonify({"success": True, "message": "Đã lưu cấu hình API vào CSDL cục bộ (SQLite) thành công!"})
 
     with app.app_context():
         try:

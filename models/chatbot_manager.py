@@ -11,7 +11,7 @@ import numpy as np
 import psutil
 import requests
 from flask import Blueprint, current_app, jsonify, request, session
-from models.session_limiter import build_temp_filename
+from models.session_limiter import build_temp_filename, protect_temp_file, unprotect_temp_file
 
 chatbot_bp = Blueprint('chatbot_bp', __name__)
 
@@ -34,8 +34,8 @@ SUPPORTED_PROVIDERS = {'google_gemini', 'openrouter', 'xai', 'groq'}
 VISION_MODEL_HINTS = ('vision', 'omni', 'gemini', 'qwen', 'llava', 'gpt-4o', 'pixtral', '-vl', 'scout', 'maverick')
 
 DEFAULT_SYSTEM_PROMPT = """Bạn là trợ lý AI của hệ thống giám sát và phân tích an ninh.
-Bạn được kết nối trực tiếp với cơ sở dữ liệu MySQL lưu lịch sử nhận diện từ luồng Camera RTSP.
-Hãy hỗ trợ giải đáp về các tính năng của hệ thống, báo cáo tình hình an ninh từ dữ liệu RTSP đã học trong MySQL, phân tích hành vi, cảnh báo và hướng dẫn vận hành.
+Bạn được kết nối trực tiếp với cơ sở dữ liệu cục bộ (SQLite) lưu lịch sử nhận diện từ luồng Camera RTSP.
+Hãy hỗ trợ giải đáp về các tính năng của hệ thống, báo cáo tình hình an ninh từ dữ liệu RTSP đã lưu trong hệ thống, phân tích hành vi, cảnh báo và hướng dẫn vận hành.
 Trả lời bằng tiếng Việt lịch sự, súc tích, dễ hiểu.
 Khi cần phân tích hoặc hướng dẫn nhiều ý, dùng Markdown rõ ràng: tiêu đề ngắn, danh sách gạch đầu dòng hoặc đánh số; mỗi ý nằm trên một dòng và có một dòng trống giữa các đoạn. Không dùng bảng Markdown."""
 
@@ -81,7 +81,10 @@ def _update_setting(key, value):
             )
         db.session.commit()
     except Exception:
-        pass
+        try:
+            current_app.extensions['sqlalchemy'].session.rollback()
+        except Exception:
+            pass
 
 
 def _read_chat_tokens():
@@ -377,7 +380,7 @@ def get_recent_rtsp_context(limit=15):
 
     if not summaries:
         return ''
-    return '\n\n[Dữ liệu cảnh báo camera RTSP đã ghi nhận trong MySQL gần đây]:\n' + '\n'.join(summaries)
+    return '\n\n[Dữ liệu cảnh báo camera RTSP đã ghi nhận trong CSDL cục bộ gần đây]:\n' + '\n'.join(summaries)
 
 
 def resize_and_encode_frame(frame):
@@ -395,12 +398,13 @@ def resize_and_encode_frame(frame):
 
 def extract_video_frames(upload, suffix, client_id='guest'):
     temp_path = None
+    capture = None
     try:
         _, temp_path = build_temp_filename('chat', client_id, suffix)
+        protect_temp_file(temp_path)
         upload.save(temp_path)
         capture = cv2.VideoCapture(temp_path)
         if not capture.isOpened():
-            capture.release()
             return []
         frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
         positions = [0, frame_count // 2, max(frame_count - 1, 0)] if frame_count > 2 else [0, 1, 2]
@@ -411,14 +415,20 @@ def extract_video_frames(upload, suffix, client_id='guest'):
             data_url = resize_and_encode_frame(frame) if success else None
             if data_url and data_url not in images:
                 images.append(data_url)
-        capture.release()
         return images
     finally:
-        if temp_path and os.path.exists(temp_path):
+        if capture is not None:
             try:
-                os.remove(temp_path)
+                capture.release()
             except Exception:
                 pass
+        if temp_path:
+            unprotect_temp_file(temp_path)
+            if os.path.exists(temp_path):
+                try:
+                    os.remove(temp_path)
+                except Exception:
+                    pass
 
 
 @chatbot_bp.route('/api/chatbot/verify-pin', methods=['POST'])

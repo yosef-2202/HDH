@@ -187,8 +187,20 @@ def get_video_credentials():
     return selected_key, model_name, keys
 
 
+def _cleanup_stale_jobs_unlocked(max_age_sec: float = 1800.0):
+    now = time.time()
+    stale = [
+        k for k, st in _job_states.items()
+        if st.get("completed") and (now - st.get("updated_at", now) > max_age_sec)
+    ]
+    for k in stale:
+        _job_states.pop(k, None)
+        _sse_queues.pop(k, None)
+
+
 def _get_q(sid: str) -> queue.Queue:
     with _sse_lock:
+        _cleanup_stale_jobs_unlocked()
         if sid not in _sse_queues:
             _sse_queues[sid] = queue.Queue(maxsize=1000)
         if sid not in _job_states:
@@ -492,6 +504,7 @@ def _detect_boxes_opencv(frame, prev_gray):
 def _bg_analyze(session_id: str, video_path: str, orig_name: str, client_id: str = ""):
     _get_q(session_id)
     protect_temp_file(video_path)
+    cap = None
     try:
         api_key, _, _ = get_video_credentials()
         if not api_key:
@@ -590,6 +603,7 @@ def _bg_analyze(session_id: str, video_path: str, orig_name: str, client_id: str
             frame_idx += 1
 
         cap.release()
+        cap = None
 
         if len(samples) < 2 and fallback_frames:
             target_count = min(3, len(fallback_frames))
@@ -664,6 +678,11 @@ def _bg_analyze(session_id: str, video_path: str, orig_name: str, client_id: str
             'status': '🚨 Nguy hiểm', 'status_code': 'danger'
         })
     finally:
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
         unprotect_temp_file(video_path)
         if is_auto_clean_enabled():
             try:
@@ -684,6 +703,12 @@ def _sse_gen(session_id: str):
             if payload.get('type') == 'complete':
                 break
         except queue.Empty:
+            with _sse_lock:
+                st = _job_states.get(session_id)
+                is_done = bool(st and st.get('completed'))
+            if is_done:
+                yield 'data: {"type":"complete","progress":100}\n\n'
+                break
             yield 'data: {"type":"ping"}\n\n'
 
 
@@ -711,6 +736,9 @@ def api_video_upload():
         get_limiter('video').release(client_id, cleanup_temp=False)
         return jsonify({'success': False, 'message': 'Không có file video'}), 400
     f = request.files['video']
+    if not f or not f.filename:
+        get_limiter('video').release(client_id, cleanup_temp=False)
+        return jsonify({'success': False, 'message': 'Vui lòng chọn tệp video hợp lệ'}), 400
 
     f.stream.seek(0, os.SEEK_END)
     size = f.stream.tell()
@@ -723,11 +751,15 @@ def api_video_upload():
     base_id, filepath = build_temp_filename('video', client_id, ext)
     protect_temp_file(filepath)
     filename = os.path.basename(filepath)
-    f.save(filepath)
-
-    session_id = base_id
-    _get_q(session_id)
-    threading.Thread(target=_bg_analyze, args=(session_id, filepath, f.filename, client_id), daemon=True).start()
+    try:
+        f.save(filepath)
+        session_id = base_id
+        _get_q(session_id)
+        threading.Thread(target=_bg_analyze, args=(session_id, filepath, f.filename, client_id), daemon=True).start()
+    except Exception as exc:
+        unprotect_temp_file(filepath)
+        get_limiter('video').release(client_id, cleanup_temp=False)
+        return jsonify({'success': False, 'message': f'Lỗi lưu tệp video: {exc}'}), 500
 
     return jsonify({'success': True, 'session_id': session_id, 'video_url': f'/serve_video/{filename}'})
 

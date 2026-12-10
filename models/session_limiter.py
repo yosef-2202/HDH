@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 # File: models/session_limiter.py
+from __future__ import annotations
+
 import os
 import glob
 import re
@@ -121,7 +123,7 @@ def cleanup_session_temp_files(module_prefix: str, client_id: str, force: bool =
                 patterns.append(f"image_{cid}_*")
 
             for pat in patterns:
-                pattern = os.path.join(folder, pat)
+                pattern = os.path.join(glob.escape(folder), pat)
                 for fpath in glob.glob(pattern):
                     try:
                         if os.path.isfile(fpath):

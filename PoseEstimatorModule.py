@@ -37,12 +37,14 @@ class PoseEstimator:
         self.results = None
 
     def process_frame(self):
+        if not self.cap or not self.cap.isOpened():
+            return None
         success, img = self.cap.read()
         if not success:
             return None
 
+        img = cv2.resize(img, (720, 1080))
         imgRGB = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-        img = cv2.resize(img, (720, 1080)) 
         self.results = self.pose.process(imgRGB)
 
         if self.results.pose_landmarks:
@@ -57,7 +59,10 @@ class PoseEstimator:
         return img
 
     def release(self):
-        self.cap.release()
+        if hasattr(self, 'pose') and self.pose is not None:
+            self.pose.close()
+        if hasattr(self, 'cap') and self.cap is not None:
+            self.cap.release()
         cv2.destroyAllWindows()
 
     def get_position(self, img, landmark_ids=None, draw=True):

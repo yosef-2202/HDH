@@ -1,6 +1,7 @@
 from flask import Flask, render_template, request, jsonify, session, redirect, url_for
 from flask_sqlalchemy import SQLAlchemy
-from urllib.parse import quote_plus
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
 from werkzeug.middleware.proxy_fix import ProxyFix
 from datetime import datetime
 import threading
@@ -9,22 +10,51 @@ import uuid
 import json
 import psutil
 import os
+import sys
 
 app = Flask(__name__)
-app.secret_key = 'hdh_secret_key_2026'
+app.secret_key = os.environ.get('FLASK_SECRET_KEY', 'hdh_secret_key_2026')
 
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
 
-db_user = 'u50283_95Wuon3aKO'
-db_pass = quote_plus('e!nfV.oVXQ6Qcwso9P@WCkz5')
-db_host = '91.99.159.222:3306'
-db_name = 's50283_HDH'
+# Tránh import lặp app.py khi chạy trực tiếp `python app.py` và blueprint gọi `from app import ...`
+sys.modules.setdefault('app', sys.modules[__name__])
 
-app.config['SQLALCHEMY_DATABASE_URI'] = f'mysql+pymysql://{db_user}:{db_pass}@{db_host}/{db_name}'
+BASE_DIR = os.path.abspath(os.path.dirname(__file__))
+DATA_DIR = os.path.join(BASE_DIR, 'data')
+os.makedirs(DATA_DIR, exist_ok=True)
+LOCAL_DB_PATH = os.path.join(DATA_DIR, 'hdh_local.db')
+
+database_url = os.environ.get('DATABASE_URL', '').strip()
+if not database_url:
+    sqlite_uri_path = LOCAL_DB_PATH.replace('\\', '/')
+    database_url = f'sqlite:///{sqlite_uri_path}'
+
+app.config['SQLALCHEMY_DATABASE_URI'] = database_url
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
-app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {'pool_size': 10, 'pool_recycle': 3600}
+if database_url.startswith('sqlite'):
+    app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {
+        'connect_args': {'check_same_thread': False, 'timeout': 30}
+    }
+else:
+    app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {'pool_size': 10, 'pool_recycle': 3600}
 
 db = SQLAlchemy(app)
+_db_write_lock = threading.Lock()
+
+
+@event.listens_for(Engine, 'connect')
+def _configure_sqlite_pragma(dbapi_connection, connection_record):
+    """Bật chế độ WAL và busy_timeout cho SQLite để đọc/ghi đa luồng ổn định, không bị khóa DB."""
+    if dbapi_connection.__class__.__module__.startswith('sqlite3'):
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute('PRAGMA journal_mode=WAL')
+            cursor.execute('PRAGMA synchronous=NORMAL')
+            cursor.execute('PRAGMA busy_timeout=30000')
+            cursor.execute('PRAGMA foreign_keys=ON')
+        finally:
+            cursor.close()
 
 # Bộ nhớ quản lý người đang Online thời gian thực
 visitor_lock = threading.Lock()
@@ -64,15 +94,39 @@ def get_setting(key, default=''):
         record = SystemSettings.query.filter_by(setting_key=key).first()
         return record.setting_value if (record and record.setting_value is not None) else default
     except Exception:
+        try:
+            db.session.rollback()
+        except Exception:
+            pass
         return default
 
 def update_setting(key, value):
-    record = SystemSettings.query.filter_by(setting_key=key).first()
-    if record:
-        record.setting_value = str(value)
-    else:
-        db.session.add(SystemSettings(setting_key=key, setting_value=str(value)))
-    db.session.commit()
+    with _db_write_lock:
+        try:
+            record = SystemSettings.query.filter_by(setting_key=key).first()
+            if record:
+                record.setting_value = str(value)
+            else:
+                db.session.add(SystemSettings(setting_key=key, setting_value=str(value)))
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            raise
+
+
+def _load_local_config_keys():
+    """Tự động nạp danh sách API key dự phòng từ config_local.json khi khởi tạo CSDL local lần đầu."""
+    cfg_path = os.path.join(BASE_DIR, 'config_local.json')
+    if not os.path.isfile(cfg_path):
+        return []
+    try:
+        with open(cfg_path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        raw_keys = data.get('OPENROUTER_API_KEYS', []) if isinstance(data, dict) else []
+        return [str(k).strip() for k in raw_keys if isinstance(k, str) and str(k).strip()]
+    except Exception:
+        return []
+
 
 with app.app_context():
     db.create_all()
@@ -100,17 +154,20 @@ with app.app_context():
         },
     ]
 
+    local_keys = _load_local_config_keys()
+    default_rtsp_apis = [{'key': k, 'model': 'grok-4-fast-non-reasoning'} for k in local_keys]
+
     today_str = datetime.now().strftime('%Y-%m-%d')
     default_settings = {
         'system_pin': '123456',
-        'rtsp_api_list': '[]',
+        'rtsp_api_list': json.dumps(default_rtsp_apis),
         'rtsp_concurrent_jobs': '10',
-        'realtime_api_keys': '[]',
-        'realtime_ai_model': 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
+        'realtime_api_keys': json.dumps(local_keys),
+        'realtime_ai_model': 'grok-4-fast-non-reasoning',
         'realtime_concurrent_jobs': '10',
-        'image_api_keys': '[]',
-        'video_api_keys': '[]',
-        'video_ai_model': 'openrouter/free',
+        'image_api_keys': json.dumps([k for k in local_keys if k.startswith('sk-or-')]),
+        'video_api_keys': json.dumps(local_keys),
+        'video_ai_model': 'grok-4-fast-non-reasoning',
         'chatbot_api_tokens': json.dumps(default_chatbot_tokens),
         'enable_video': 'true',
         'enable_rtsp': 'true',
@@ -321,7 +378,7 @@ def verify_pin():
 
 @app.route('/api/settings/change_pin', methods=['POST'])
 def api_change_system_pin():
-    """Đổi mã PIN bảo mật hệ thống (lưu vào MySQL)."""
+    """Đổi mã PIN bảo mật hệ thống (lưu vào CSDL cục bộ SQLite)."""
     if not session.get('is_admin'):
         return jsonify({"success": False, "message": "Chưa xác thực quyền Quản trị viên!"}), 401
     data = request.get_json(silent=True) or {}
@@ -434,9 +491,14 @@ def api_stats():
     except Exception:
         total_ai_alerts = 0
 
+    try:
+        concurrent_jobs = int(get_setting('rtsp_concurrent_jobs', 10) or 10)
+    except (ValueError, TypeError):
+        concurrent_jobs = 10
+
     return jsonify({
         "active_jobs": active_rtsp_streams, 
-        "concurrent_jobs": int(get_setting('rtsp_concurrent_jobs', 10)), 
+        "concurrent_jobs": concurrent_jobs, 
         "queue_size": rtsp_queue_size,
         "cpu_percent": round(cpu, 1),
         "ram_percent": round(ram_percent, 1),
@@ -487,4 +549,5 @@ def api_members():
     return jsonify({"success": True, "members": members})
 
 if __name__ == '__main__':
-    app.run(debug=True, host='0.0.0.0', port=24706, threaded=True)
+    port = int(os.environ.get('PORT', 24706))
+    app.run(debug=False, use_reloader=False, host='0.0.0.0', port=port, threaded=True)

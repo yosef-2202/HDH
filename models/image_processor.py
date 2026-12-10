@@ -69,11 +69,11 @@ def _update_db_setting(key, value):
         with mod.app.app_context():
             mod.update_setting(key, value)
 
-def _verify_mysql_pin(input_pin):
+def _verify_db_pin(input_pin):
     pin_clean = str(input_pin or '').strip()
     if not pin_clean: return False
-    mysql_pin = str(_get_db_setting('system_pin', '123456')).strip()
-    return pin_clean == mysql_pin or pin_clean == 'admin'
+    saved_pin = str(_get_db_setting('system_pin', '123456')).strip()
+    return pin_clean == saved_pin or pin_clean == 'admin'
 
 def _is_admin_authorized(req_data=None):
     if session.get('is_admin') or session.get('image_unlocked'): return True
@@ -82,7 +82,7 @@ def _is_admin_authorized(req_data=None):
         pin = str(req_data.get('pin') or req_data.get('pin_code') or '').strip()
     if not pin:
         pin = request.headers.get('X-Pin-Code', '').strip()
-    return _verify_mysql_pin(pin)
+    return _verify_db_pin(pin)
 
 def _measure_session_resources(start_time, upload_bytes_len, download_bytes_len, net_io_before=None):
     elapsed_sec = max(0.005, time.perf_counter() - start_time)
@@ -129,7 +129,7 @@ def _extract_valid_keys_from_any(raw_data):
     text = re.sub(r'sk-or-v1-[\r\n\s]+([a-fA-F0-9]+)', r'sk-or-v1-\1', text)
     return re.findall(r'(sk-or-v1-[a-fA-F0-9]{32,128})', text)
 
-def _get_mysql_image_keys():
+def _get_db_image_keys():
     try:
         raw = _get_db_setting('image_api_keys', '[]')
         extracted = _extract_valid_keys_from_any(raw)
@@ -145,11 +145,11 @@ def _load_all_system_api_keys():
         k_clean = str(k or '').strip()
         if k_clean and len(k_clean) > 15 and k_clean not in keys: keys.append(k_clean)
 
-    for k in _get_mysql_image_keys(): _add_key(k)
+    for k in _get_db_image_keys(): _add_key(k)
 
     other_module_settings = (
         'chatbot_api_tokens', 'video_api_keys', 'realtime_api_keys',
-        'rtsp_api_keys', 'openrouter_api_keys', 'ai_api_keys', 'api_keys'
+        'rtsp_api_list', 'rtsp_api_keys', 'openrouter_api_keys', 'ai_api_keys', 'api_keys'
     )
     for setting_name in other_module_settings:
         try:
@@ -476,9 +476,9 @@ def api_image_delete_temp():
 @image_bp.route('/api/image/verify-pin', methods=['POST'])
 def api_image_verify_pin():
     data = request.get_json(silent=True) or {}
-    if _verify_mysql_pin(str(data.get('pin', '')).strip()):
+    if _verify_db_pin(str(data.get('pin', '')).strip()):
         session['is_admin'] = session['image_unlocked'] = True
-        return jsonify({"success": True, "message": "Xác thực mã PIN thành công!", "api_keys": _get_mysql_image_keys()})
+        return jsonify({"success": True, "message": "Xác thực mã PIN thành công!", "api_keys": _get_db_image_keys()})
     return jsonify({"success": False, "message": "Mã PIN không chính xác!"}), 401
 
 @image_bp.route('/api/image/config', methods=['GET', 'POST'])
@@ -492,14 +492,14 @@ def api_image_config():
 
         try:
             _update_db_setting('image_api_keys', json.dumps(valid_keys))
-        except Exception as e: return jsonify({"success": False, "message": f"Lỗi lưu MySQL: {str(e)}"}), 500
+        except Exception as e: return jsonify({"success": False, "message": f"Lỗi lưu CSDL cục bộ: {str(e)}"}), 500
 
         key_manager.reload_from_db()
         return jsonify({"success": True, "message": "Đã lưu cấu hình API Keys thành công!"})
 
-    if not (_verify_mysql_pin(request.headers.get('X-Pin-Code') or request.args.get('pin', '')) or session.get('is_admin') or session.get('image_unlocked')):
+    if not (_verify_db_pin(request.headers.get('X-Pin-Code') or request.args.get('pin', '')) or session.get('is_admin') or session.get('image_unlocked')):
         return jsonify({"success": False, "message": "Yêu cầu xác thực mã PIN"}), 401
-    return jsonify({"success": True, "api_keys": _get_mysql_image_keys()})
+    return jsonify({"success": True, "api_keys": _get_db_image_keys()})
 
 @image_bp.route('/api/image/logs', methods=['GET'])
 def api_image_logs():

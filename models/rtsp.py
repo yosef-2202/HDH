@@ -1,4 +1,6 @@
 # -*- coding: utf-8 -*-
+from __future__ import annotations
+
 from flask import Blueprint, render_template, Response, request, jsonify
 import cv2
 import threading
@@ -19,6 +21,9 @@ from models.session_limiter import (
     build_temp_filename,
     cleanup_session_temp_files,
     is_auto_clean_enabled,
+    protect_temp_file,
+    unprotect_temp_file,
+    is_file_protected,
     sanitize_id,
 )
 
@@ -70,7 +75,7 @@ MAX_CLIENTS = 10
 clients = {}
 clients_lock = threading.Lock()
 
-# Danh sách cảnh báo toàn cục đồng bộ với MySQL để Chatbot học dữ liệu
+# Danh sách cảnh báo toàn cục đồng bộ với CSDL cục bộ (SQLite) để Chatbot học dữ liệu
 global_alerts = []
 
 # Hàng đợi dùng chung cho tất cả Client
@@ -158,51 +163,69 @@ def load_recent_alerts_from_db(client_id=None, limit=20):
         return []
 
 
-def save_alert_to_mysql(client_id, rtsp_url, alert_obj, prediction_text):
+def save_alert_to_db(client_id, rtsp_url, alert_obj, prediction_text):
     try:
-        from app import app, db, RtspAlert
+        from app import app, db, RtspAlert, _db_write_lock
         cid = sanitize_id(client_id)
-        with app.app_context():
-            new_record = RtspAlert(
-                alert_id=alert_obj["id"],
-                client_id=cid,
-                rtsp_url=rtsp_url,
-                time_str=alert_obj["time"],
-                behavior=alert_obj["behavior"],
-                level=alert_obj["level"],
-                badge=alert_obj["badge"],
-                description=alert_obj["desc"],
-                prediction=prediction_text,
-                process_time=alert_obj["process_time"],
-                os_metrics=alert_obj["os_metrics"],
-                video_url=alert_obj["temp_video_url"],
-                created_at=datetime.now()
-            )
-            db.session.add(new_record)
-            db.session.commit()
+        with _db_write_lock:
+            with app.app_context():
+                try:
+                    existing = RtspAlert.query.filter_by(alert_id=alert_obj["id"]).first()
+                    if existing:
+                        return
+                    new_record = RtspAlert(
+                        alert_id=alert_obj["id"],
+                        client_id=cid,
+                        rtsp_url=rtsp_url,
+                        time_str=alert_obj["time"],
+                        behavior=alert_obj["behavior"],
+                        level=alert_obj["level"],
+                        badge=alert_obj["badge"],
+                        description=alert_obj["desc"],
+                        prediction=prediction_text,
+                        process_time=alert_obj["process_time"],
+                        os_metrics=alert_obj["os_metrics"],
+                        video_url=alert_obj["temp_video_url"],
+                        created_at=datetime.now()
+                    )
+                    db.session.add(new_record)
+                    db.session.commit()
+                except Exception:
+                    db.session.rollback()
+                    raise
     except Exception as e:
-        print(f"[RTSP MySQL Error] Không thể lưu vào DB: {e}")
+        print(f"[RTSP DB Error] Không thể lưu vào CSDL cục bộ: {e}")
+
+
+# Giữ alias tương thích ngược
+save_alert_to_mysql = save_alert_to_db
 
 
 def init_client(client_id, rtsp_url=''):
+    global global_alerts
     cid = sanitize_id(client_id)
     client_alerts = load_recent_alerts_from_db(client_id=cid, limit=20)
     with clients_lock:
-        global global_alerts
-        if not global_alerts:
-            global_alerts = load_recent_alerts_from_db(client_id=None, limit=50)
+        need_global = not bool(global_alerts)
+    loaded_global = load_recent_alerts_from_db(client_id=None, limit=50) if need_global else None
+
+    with clients_lock:
+        if not global_alerts and loaded_global:
+            global_alerts = loaded_global
         if cid not in clients:
             clients[cid] = {
                 'logs': [],
                 'alerts': client_alerts,
                 'last_api_call_time': 0,
                 'is_analyzing': False,
+                'stop_requested': False,
                 'camera': None,
                 'rtsp_url': rtsp_url,
                 'active_api_info': '--',
                 'latest_metrics': None
             }
         else:
+            clients[cid]['stop_requested'] = False
             if rtsp_url:
                 clients[cid]['rtsp_url'] = rtsp_url
         return True
@@ -270,14 +293,15 @@ def get_api_credentials():
 
 def start_workers_if_needed():
     global workers_started, current_workers_count
-    with worker_lock:
-        from app import app, get_setting
-        with app.app_context():
-            try:
-                target_workers = int(get_setting('rtsp_concurrent_jobs', 10) or 10)
-            except Exception:
-                target_workers = 10
+    from app import app, get_setting
+    with app.app_context():
+        try:
+            target_workers = int(get_setting('rtsp_concurrent_jobs', 10) or 10)
+        except Exception:
+            target_workers = 10
+    target_workers = max(1, min(20, target_workers))
 
+    with worker_lock:
         if not workers_started:
             current_workers_count = 0
 
@@ -315,6 +339,8 @@ def record_short_clip(frame_list, alert_id) -> str:
     if not frame_list:
         return f"/static/temp/{alert_id}.webm"
     filepath = os.path.join(TEMP_FOLDER, f"{alert_id}.webm")
+    protect_temp_file(filepath)
+    out = None
     try:
         height, width, _ = frame_list[0].shape
         fourcc = cv2.VideoWriter_fourcc(*'VP80')
@@ -322,21 +348,40 @@ def record_short_clip(frame_list, alert_id) -> str:
         if out.isOpened():
             for f in frame_list:
                 out.write(f)
-            out.release()
+        out.release()
+        out = None
 
         if os.path.exists(filepath) and os.path.getsize(filepath) > 0:
             return f"/static/temp/{alert_id}.webm"
+
+        if os.path.exists(filepath) and os.path.getsize(filepath) == 0:
+            try:
+                os.remove(filepath)
+            except Exception:
+                pass
 
         jpg_path = os.path.join(TEMP_FOLDER, f"{alert_id}.jpg")
         cv2.imwrite(jpg_path, frame_list[-1])
         return f"/static/temp/{alert_id}.jpg"
     except Exception:
+        if out is not None:
+            try:
+                out.release()
+            except Exception:
+                pass
         try:
             jpg_path = os.path.join(TEMP_FOLDER, f"{alert_id}.jpg")
             cv2.imwrite(jpg_path, frame_list[-1])
             return f"/static/temp/{alert_id}.jpg"
         except Exception:
             return f"/static/temp/{alert_id}.webm"
+    finally:
+        if out is not None:
+            try:
+                out.release()
+            except Exception:
+                pass
+        unprotect_temp_file(filepath)
 
 
 def push_log(client_id, message):
@@ -414,7 +459,11 @@ Dự đoán sự việc: Khách hàng đang mua sắm."""
     last_error = "Không kết nối được AI"
     used_model_info = "--"
 
-    for api_entry in valid_apis:
+    # Bắt đầu từ key được Round-Robin chọn, sau đó dự phòng các key còn lại
+    apis_to_try = [{'key': api_key, 'model': model_name}] + [
+        a for a in valid_apis if a['key'] != api_key
+    ]
+    for api_entry in apis_to_try:
         cur_key = api_entry['key']
         cur_model = api_entry['model']
         target_endpoint, candidate_models, is_direct_api = build_candidate_models_for_key(cur_key, cur_model)
@@ -506,7 +555,7 @@ Dự đoán sự việc: Khách hàng đang mua sắm."""
         push_log(cid, f"[{datetime.now().strftime('%H:%M:%S')}] [{thread_name}] Không có đối tượng ({os_metrics_str})")
         return
 
-    part1, part2 = text.split("PHẦN 2") if "PHẦN 2" in text else (text, "")
+    part1, part2 = text.split("PHẦN 2", 1) if "PHẦN 2" in text else (text, "")
     detected_objects, main_actions = [], []
 
     for line in part1.split('\n'):
@@ -577,7 +626,7 @@ Dự đoán sự việc: Khách hàng đang mua sắm."""
                 if len(clients[cid]['alerts']) > 20:
                     clients[cid]['alerts'].pop()
 
-        save_alert_to_mysql(cid, rtsp_url, alert_obj, prediction)
+        save_alert_to_db(cid, rtsp_url, alert_obj, prediction)
 
 
 def generate_frames(rtsp_url, client_id):
@@ -597,7 +646,12 @@ def generate_frames(rtsp_url, client_id):
 
     try:
         while True:
-            get_limiter('rtsp').try_acquire_stream(cid)
+            slot_check = get_limiter('rtsp').try_acquire_stream(cid)
+            if not slot_check.get("allowed"):
+                break
+            with clients_lock:
+                if clients.get(cid, {}).get('stop_requested'):
+                    break
             if not camera.isOpened():
                 break
             success, frame = camera.read()
@@ -616,13 +670,19 @@ def generate_frames(rtsp_url, client_id):
                 is_busy = c_info.get('is_analyzing', False)
 
             countdown = max(0, int(api_cooldown - (current_time - last_call)))
-            if not is_busy and countdown == 0 and not analysis_queue.full():
+            if not is_busy and countdown == 0:
                 with clients_lock:
                     if cid in clients:
                         clients[cid]['is_analyzing'] = True
                         clients[cid]['last_api_call_time'] = current_time
                 alert_id, _ = build_temp_filename('rtsp', cid, '.webm')
-                analysis_queue.put((cid, frame_resized.copy(), list(recent_frames), alert_id))
+                try:
+                    analysis_queue.put_nowait((cid, frame_resized.copy(), list(recent_frames), alert_id))
+                    is_busy = True
+                except queue.Full:
+                    with clients_lock:
+                        if cid in clients:
+                            clients[cid]['is_analyzing'] = False
 
             status_text = "AI Analyzing..." if is_busy else f"Wait: {countdown}s"
             text_color = (0, 255, 255) if is_busy else ((0, 255, 0) if countdown == 0 else (0, 165, 255))
@@ -640,11 +700,6 @@ def generate_frames(rtsp_url, client_id):
                 clients[cid]['is_analyzing'] = False
                 if clients[cid]['camera'] == camera:
                     clients[cid]['camera'] = None
-
-
-@rtsp_bp.route('/rtsp')
-def rtsp_page():
-    return render_template('rtsp.html')
 
 
 @rtsp_bp.route('/video_feed')
@@ -672,16 +727,19 @@ def rtsp_data():
 
     with clients_lock:
         c_data = clients.get(cid) if cid else None
-        if not c_data:
-            logs = []
-            alerts = load_recent_alerts_from_db(client_id=cid, limit=20) if cid else []
-            active_api = '--'
-            latest_metrics = None
-        else:
+        if c_data:
             logs = c_data['logs'].copy()
             alerts = c_data['alerts'].copy()
             active_api = c_data.get('active_api_info', '--')
             latest_metrics = c_data.get('latest_metrics')
+        else:
+            logs = []
+            alerts = None
+            active_api = '--'
+            latest_metrics = None
+
+    if alerts is None:
+        alerts = load_recent_alerts_from_db(client_id=cid, limit=20) if cid else []
 
     from app import app, get_setting
     with app.app_context():
@@ -709,7 +767,7 @@ def delete_temp(clip_id):
     safe_name = os.path.basename(clip_id)
     for ext in ('.webm', '.jpg'):
         target = os.path.join(TEMP_FOLDER, f"{safe_name}{ext}")
-        if os.path.exists(target):
+        if os.path.exists(target) and not is_file_protected(target):
             try:
                 os.remove(target)
             except Exception:
@@ -719,6 +777,7 @@ def delete_temp(clip_id):
 
 @rtsp_bp.route('/api/rtsp/clear_cache', methods=['POST'])
 def clear_cache():
+    global global_alerts
     raw_cid = (request.get_json(silent=True) or {}).get('client_id', '') or request.headers.get('X-Client-ID', '')
     if not raw_cid:
         return jsonify({"success": False, "message": "Thiếu client_id"}), 400
@@ -730,14 +789,18 @@ def clear_cache():
         if cid in clients:
             clients[cid]['logs'].clear()
             clients[cid]['alerts'].clear()
-        global global_alerts
         global_alerts = [a for a in global_alerts if not str(a.get('id', '')).startswith(f"rtsp_{cid}_")]
 
     try:
-        from app import app, db, RtspAlert
-        with app.app_context():
-            RtspAlert.query.filter_by(client_id=cid).delete()
-            db.session.commit()
+        from app import app, db, RtspAlert, _db_write_lock
+        with _db_write_lock:
+            with app.app_context():
+                try:
+                    RtspAlert.query.filter_by(client_id=cid).delete()
+                    db.session.commit()
+                except Exception:
+                    db.session.rollback()
+                    raise
     except Exception:
         pass
     return jsonify({"success": True})
@@ -754,10 +817,8 @@ def stop_rtsp():
     get_limiter('rtsp').release(cid, cleanup_temp=True)
     with clients_lock:
         if cid in clients:
+            clients[cid]['stop_requested'] = True
             clients[cid]['is_analyzing'] = False
-            if clients[cid]['camera']:
-                clients[cid]['camera'].release()
-                clients[cid]['camera'] = None
             if is_auto_clean_enabled():
                 clients[cid]['logs'].clear()
                 clients[cid]['alerts'].clear()
@@ -782,9 +843,14 @@ def rtsp_config_api():
             elif isinstance(item, str) and item.strip():
                 cleaned_list.append({'key': item.strip(), 'model': DEFAULT_VISION_MODEL})
 
+        try:
+            c_jobs = max(1, min(20, int(data.get('concurrent_jobs', 10) or 10)))
+        except (ValueError, TypeError):
+            c_jobs = 10
+
         with app.app_context():
             update_setting('rtsp_api_list', json.dumps(cleaned_list))
-            update_setting('rtsp_concurrent_jobs', str(data.get('concurrent_jobs', 10)))
+            update_setting('rtsp_concurrent_jobs', str(c_jobs))
 
         start_workers_if_needed()
         return jsonify({"success": True})
