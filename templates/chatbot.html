@@ -4,7 +4,7 @@
 
 {% block content %}
 <div class="container-fluid p-0">
-    <!-- TIÊU ĐỀ & THANH ĐIỀU KHIỂN TRÊN -->
+    
     <div class="d-flex flex-wrap justify-content-between align-items-center mb-3 px-2">
         <div>
             <h4 class="fw-bold mb-1" style="color: #d47a53;">
@@ -28,7 +28,39 @@
         </div>
     </div>
 
-    <!-- KHUNG CHAT CHÍNH -->
+    <section class="chat-resource-panel" aria-label="Tài nguyên Chatbox">
+        <div class="chat-resource-heading">
+            <strong><i class="fa-solid fa-gauge-high me-2"></i>Tài Nguyên Chatbox</strong>
+            <div class="chat-resource-tags">
+                <span id="chatResourceStatus">Luồng: Chờ</span>
+                <span id="chatResourceModel">Model: Đang tải</span>
+            </div>
+        </div>
+        <div class="chat-resource-grid">
+            <div class="chat-resource-tile">
+                <div><i class="fa-solid fa-microchip text-primary me-1"></i>CPU TIẾN TRÌNH</div>
+                <strong id="chatCpuValue">--</strong>
+                <small id="chatCpuDetail">Chưa có lượt xử lý</small>
+            </div>
+            <div class="chat-resource-tile">
+                <div><i class="fa-solid fa-memory text-success me-1"></i>BỘ NHỚ RAM</div>
+                <strong id="chatRamValue">--</strong>
+                <small id="chatRamDetail">RAM tiến trình web</small>
+            </div>
+            <div class="chat-resource-tile">
+                <div><i class="fa-solid fa-wifi me-1"></i>ĐƯỜNG TRUYỀN</div>
+                <strong id="chatNetworkValue">0 Mbps</strong>
+                <small id="chatNetworkDetail">↑ 0 KB | ↓ 0 KB</small>
+            </div>
+            <div class="chat-resource-tile">
+                <div><i class="fa-solid fa-stopwatch text-warning me-1"></i>THỜI GIAN XỬ LÝ</div>
+                <strong id="chatTimeValue">0 ms</strong>
+                <small id="chatTimeDetail">Chưa có lượt xử lý</small>
+            </div>
+        </div>
+        <div class="chat-resource-note">CPU/RAM đo ở tiến trình web; mạng và thời gian đo lượt hỏi trong phiên trang này.</div>
+    </section>
+
     <div class="card custom-card border-0" style="height: calc(100vh - 175px); min-height: 560px; display: flex; flex-direction: column; overflow: hidden;">
         <div class="viewport-header py-3 px-4 flex-wrap gap-3">
             <div class="d-flex align-items-center gap-3">
@@ -125,7 +157,7 @@
     </div>
 </div>
 
-<!-- MODAL CẤU HÌNH CHATBOX 2 BƯỚC -->
+
 <div class="modal fade" id="chatbotConfigModal" tabindex="-1" aria-hidden="true">
     <div id="chatbotModalDialog" class="modal-dialog modal-sm modal-dialog-centered modal-dialog-scrollable">
         <div class="modal-content overflow-hidden" style="border-radius: 20px; border: none;">
@@ -134,7 +166,7 @@
                 <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Đóng"></button>
             </div>
             <div class="modal-body p-4" style="background: #fdfbf7;">
-                <!-- BƯỚC 1: BOX NHẬP PASS -->
+                
                 <div id="chatbotPinSection" class="text-center">
                     <p class="small fw-bold mb-3" style="color: #8c7b70;">Nhập mật khẩu quản trị (PIN) để mở cấu hình:</p>
                     <form id="chatbotPinForm" onsubmit="event.preventDefault(); verifyChatbotPin();">
@@ -146,7 +178,7 @@
                     <div id="chatbotPinError" class="text-danger small fw-bold mt-2" role="alert"></div>
                 </div>
 
-                <!-- BƯỚC 2: KHUNG CẤU HÌNH API KEY -->
+                
                 <div id="chatbotTokenEditor" class="d-none">
                     <div class="d-flex justify-content-between align-items-center mb-3">
                         <div>
@@ -173,6 +205,75 @@
 </div>
 
 <style>
+    .chat-resource-panel {
+        margin: 0 8px 14px;
+        padding: 14px 16px;
+        background: #fff7f5;
+        border: 1px solid #ffd9ca;
+        border-radius: 18px;
+        color: #5a4a42;
+    }
+    .chat-resource-heading, .chat-resource-tags {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+    }
+    .chat-resource-heading > strong { color: #d47a53; font-size: 0.95rem; }
+    .chat-resource-tags span {
+        background: #fff;
+        border: 1px solid #efd8cf;
+        border-radius: 999px;
+        padding: 3px 10px;
+        font-size: 0.76rem;
+        font-weight: 600;
+    }
+    .chat-resource-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 10px;
+        margin-top: 12px;
+    }
+    .chat-resource-tile {
+        min-width: 0;
+        min-height: 110px;
+        padding: 12px 8px;
+        border: 1px dashed #f1cdbd;
+        border-radius: 16px;
+        background: #fffdfc;
+        text-align: center;
+    }
+    .chat-resource-tile > div {
+        min-height: 34px;
+        font-size: 0.75rem;
+        font-weight: 700;
+    }
+    .chat-resource-tile > strong {
+        display: block;
+        color: #d47a53;
+        font-size: 1.55rem;
+        line-height: 1.2;
+    }
+    .chat-resource-tile > small {
+        display: block;
+        margin-top: 5px;
+        color: #8c7b70;
+        font-size: 0.72rem;
+        overflow-wrap: anywhere;
+    }
+    .chat-resource-note {
+        margin-top: 8px;
+        font-size: 0.71rem;
+        color: #8c7b70;
+    }
+    @media (max-width: 820px) {
+        .chat-resource-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 420px) {
+        .chat-resource-panel { margin-inline: 0; padding: 12px; }
+        .chat-resource-tile > strong { font-size: 1.3rem; }
+    }
     .prompt-chip {
         font-size: 0.82rem;
         padding: 5px 14px;
@@ -275,6 +376,10 @@
     let chatbotTokenRows = [];
     let previousNonVisionModelId = null;
     let verifiedPinCache = '';
+    let chatResourceTimer = null;
+    let chatResourceCompleted = 0;
+    let chatUploadedBytes = 0;
+    let chatDownloadedBytes = 0;
 
     try {
         localStorage.removeItem(CHAT_HISTORY_KEY);
@@ -326,6 +431,7 @@
     function updateActiveModelLabel() {
         const selected = document.getElementById('modelSelect').selectedOptions[0];
         document.getElementById('activeModelLabel').innerText = (selected && selected.value) ? selected.textContent : 'GPT-OSS 20B';
+        document.getElementById('chatResourceModel').textContent = `Model: ${selected && selected.value ? selected.textContent : 'Chưa chọn'}`;
     }
 
     function openChatbotConfig() {
@@ -541,9 +647,123 @@
                 : `<span class="badge badge-status-warning ms-1"><i class="fa-solid fa-bolt me-1"></i>Tự động dùng API Vision</span>`;
 
             const mediaLabel = file.type.startsWith('image/') ? 'Ảnh đã chọn' : 'Video đã chọn';
-            label.innerHTML = `<i class="fa-solid fa-file-arrow-up me-1" style="color: #d47a53;"></i><strong>${mediaLabel}</strong> ${modelNotice}`; } else { if (removeBtn) removeBtn.classList.add('d-none'); if (previousNonVisionModelId && chatbotModels.some(m => m.id === previousNonVisionModelId)) { modelSelect.value = previousNonVisionModelId; updateActiveModelLabel(); previousNonVisionModelId = null; } label.innerHTML = '<i class="fa-solid fa-paperclip me-1"></i> Gửi ảnh JPG/PNG/WEBP hoặc video MP4, tối đa 50 MB'; } }  function clearMediaSelection() { document.getElementById('mediaInput').value = ''; updateMediaFileLabel(); }  function handleSendMessage() { const input = document.getElementById('chatInput'); const text = input.value.trim(); const mediaFile = document.getElementById('mediaInput').files[0]; if (!text && !mediaFile) return;  if (mediaFile) updateMediaFileLabel(); const modelId = document.getElementById('modelSelect').value; const now = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); const question = text ? text : 'Hãy phân tích hành vi trong tệp này.'; const displayText = text; const mediaPreview = mediaFile ? { url: URL.createObjectURL(mediaFile), type: mediaFile.type.startsWith('image/') ? 'image' : 'video', name: mediaFile.name } : null;  renderUserBubble(displayText, now, true, mediaPreview); chatHistory.push({ role: 'user', content: displayText, time: now });  input.value = ''; input.style.height = 'auto'; clearMediaSelection();  const typingId = showTypingIndicator(); setSendingState(true);  let requestOptions; if (mediaFile) { const formData = new FormData(); formData.append('media', mediaFile); formData.append('question', question); formData.append('model_id', modelId); requestOptions = { method: 'POST', body: formData }; } else { requestOptions = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message: question, history: chatHistory.slice(0, -1).map(h => ({ role: h.role, content: h.content })), model_id: modelId }) }; }  fetch(mediaFile ? '/api/chatbot/analyze-media' : '/api/chatbot/chat', requestOptions) .then(res => res.json()) .then(data => { removeTypingIndicator(typingId); setSendingState(false);  const botTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); const botResponse = data.response ? data.response : "Không nhận được phản hồi."; if (!data.success) { renderBotBubble(botResponse, botTime, null, null, true); return; } const latency = data.latency ? `${data.latency}s` : null;
-                if (data.latency) document.getElementById('latencyBadge').innerText = `Độ trễ: ${data.latency}s`;  const usedModel = data.model ? data.model : modelId; renderBotBubble(botResponse, botTime, latency, usedModel, true); chatHistory.push({ role: 'assistant', content: botResponse, time: botTime, latency: latency, model: usedModel }); }) .catch(err => { removeTypingIndicator(typingId); setSendingState(false); renderBotBubble(`❌ **Lỗi mạng hoặc máy chủ:** ${err.message}. Vui lòng thử lại.`, now, null, null, true);
+            label.innerHTML = `<i class="fa-solid fa-file-arrow-up me-1" style="color: #d47a53;"></i><strong>${mediaLabel}</strong> ${modelNotice}`; } else { if (removeBtn) removeBtn.classList.add('d-none'); if (previousNonVisionModelId && chatbotModels.some(m => m.id === previousNonVisionModelId)) { modelSelect.value = previousNonVisionModelId; updateActiveModelLabel(); previousNonVisionModelId = null; } label.innerHTML = '<i class="fa-solid fa-paperclip me-1"></i> Gửi ảnh JPG/PNG/WEBP hoặc video MP4, tối đa 50 MB'; } }  function clearMediaSelection() { document.getElementById('mediaInput').value = ''; updateMediaFileLabel(); }  function startChatResource() {
+        const startedAt = performance.now();
+        document.getElementById('chatResourceStatus').textContent = 'Luồng: Đang xử lý';
+        document.getElementById('chatTimeDetail').textContent = 'Đang chờ phản hồi';
+        clearInterval(chatResourceTimer);
+        chatResourceTimer = setInterval(() => {
+            document.getElementById('chatTimeValue').textContent = `${Math.round(performance.now() - startedAt)} ms`;
+        }, 100);
+        return startedAt;
+    }
+
+    function finishChatResource(startedAt, sentBytes, receivedBytes, usage) {
+        clearInterval(chatResourceTimer);
+        chatResourceTimer = null;
+        const elapsedMs = Math.max(1, Math.round(performance.now() - startedAt));
+        chatResourceCompleted += 1;
+        chatUploadedBytes += sentBytes;
+        chatDownloadedBytes += receivedBytes;
+        document.getElementById('chatResourceStatus').textContent = 'Luồng: Chờ';
+        document.getElementById('chatTimeValue').textContent = `${elapsedMs} ms`;
+        document.getElementById('chatTimeDetail').textContent = `Đã xử lý ${chatResourceCompleted} lượt trong phiên`;
+        document.getElementById('chatNetworkValue').textContent = `${(((sentBytes + receivedBytes) * 8) / (elapsedMs * 1000)).toFixed(2)} Mbps`;
+        document.getElementById('chatNetworkDetail').textContent = `↑ ${(chatUploadedBytes / 1024).toFixed(1)} KB | ↓ ${(chatDownloadedBytes / 1024).toFixed(1)} KB`;
+        if (usage && Number.isFinite(Number(usage.cpu_percent))) {
+            document.getElementById('chatCpuValue').textContent = `${Number(usage.cpu_percent).toFixed(1)}%`;
+            document.getElementById('chatCpuDetail').textContent = `${Number(usage.cpu_seconds || 0).toFixed(3)} giây CPU trong lượt này`;
+        }
+        if (usage && Number.isFinite(Number(usage.memory_mb))) {
+            const used = Number(usage.memory_mb);
+            const limit = Number(usage.memory_limit_mb);
+            document.getElementById('chatRamValue').textContent = Number.isFinite(Number(usage.memory_percent))
+                ? `${Number(usage.memory_percent).toFixed(1)}%`
+                : `${used.toFixed(1)} MB`;
+            document.getElementById('chatRamDetail').textContent = limit > 0
+                ? `${used.toFixed(1)} / ${limit.toFixed(1)} MB tiến trình web`
+                : `${used.toFixed(1)} MB tiến trình web`;
+        }
+    }
+
+    async function handleSendMessage() {
+        const input = document.getElementById('chatInput');
+        const text = input.value.trim();
+        const mediaFile = document.getElementById('mediaInput').files[0];
+        if (!text && !mediaFile) return;
+        if (mediaFile) updateMediaFileLabel();
+
+        const modelId = document.getElementById('modelSelect').value;
+        const selectedModel = chatbotModels.find(model => model.id === modelId);
+        document.getElementById('chatResourceModel').textContent = `Model: ${selectedModel ? selectedModel.name : 'Chưa chọn'}`;
+        const now = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        const question = text || 'Hãy phân tích hành vi trong tệp này.';
+        const mediaPreview = mediaFile ? {
+            url: URL.createObjectURL(mediaFile),
+            type: mediaFile.type.startsWith('image/') ? 'image' : 'video',
+            name: mediaFile.name
+        } : null;
+
+        renderUserBubble(text, now, true, mediaPreview);
+        chatHistory.push({ role: 'user', content: text, time: now });
+        input.value = '';
+        input.style.height = 'auto';
+        clearMediaSelection();
+
+        const typingId = showTypingIndicator();
+        setSendingState(true);
+        const startedAt = startChatResource();
+        let requestOptions;
+        let sentBytes;
+        let receivedBytes = 0;
+        let resourceUsage = null;
+
+        if (mediaFile) {
+            const formData = new FormData();
+            formData.append('media', mediaFile);
+            formData.append('question', question);
+            formData.append('model_id', modelId);
+            requestOptions = { method: 'POST', body: formData };
+            sentBytes = mediaFile.size + new TextEncoder().encode(question + modelId).length + 512;
+        } else {
+            const body = JSON.stringify({
+                message: question,
+                history: chatHistory.slice(0, -1).map(item => ({ role: item.role, content: item.content })),
+                model_id: modelId
             });
+            requestOptions = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body };
+            sentBytes = new TextEncoder().encode(body).length;
+        }
+
+        try {
+            const response = await fetch(mediaFile ? '/api/chatbot/analyze-media' : '/api/chatbot/chat', requestOptions);
+            const body = await response.text();
+            receivedBytes = new TextEncoder().encode(body).length;
+            const data = JSON.parse(body);
+            const botTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+            const botResponse = data.response || 'Không nhận được phản hồi.';
+            if (!response.ok || !data.success) {
+                renderBotBubble(botResponse, botTime, null, null, true);
+                return;
+            }
+            resourceUsage = data.resource_usage || null;
+            const latency = data.latency ? `${data.latency}s` : null;
+            if (latency) document.getElementById('latencyBadge').innerText = `Độ trễ: ${latency}`;
+            renderBotBubble(botResponse, botTime, latency, data.model || modelId, true);
+            chatHistory.push({
+                role: 'assistant',
+                content: botResponse,
+                time: botTime,
+                latency,
+                model: data.model || modelId
+            });
+        } catch (error) {
+            renderBotBubble(`❌ **Lỗi mạng hoặc máy chủ:** ${error.message}. Vui lòng thử lại.`, now, null, null, true);
+        } finally {
+            removeTypingIndicator(typingId);
+            setSendingState(false);
+            finishChatResource(startedAt, sentBytes, receivedBytes, resourceUsage);
+        }
     }
 
     function setSendingState(isSending) {

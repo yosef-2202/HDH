@@ -8,6 +8,7 @@ from urllib.parse import quote
 
 import cv2
 import numpy as np
+import psutil
 import requests
 from flask import Blueprint, current_app, jsonify, request, session
 from models.session_limiter import build_temp_filename
@@ -20,7 +21,11 @@ XAI_API_URL = 'https://api.x.ai/v1/chat/completions'
 GEMINI_API_URL = 'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent'
 
 DEFAULT_GROQ_MODEL = 'openai/gpt-oss-20b'
-GROQ_VISION_MODEL = 'meta-llama/llama-4-scout-17b-16e-instruct'
+GROQ_VISION_MODEL = 'qwen/qwen3.8-27b'
+LEGACY_GROQ_VISION_MODELS = {
+    'meta-llama/llama-4-scout-17b-16e-instruct',
+    'qwen/qwen3.6-27b',
+}
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_VIDEO_BYTES = 50 * 1024 * 1024
 ALLOWED_IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp'}
@@ -80,7 +85,6 @@ def _update_setting(key, value):
 
 
 def _read_chat_tokens():
-    """Chỉ đọc danh sách API Token từ bảng system_settings trên MySQL."""
     try:
         tokens = json.loads(_get_setting('chatbot_api_tokens', '[]'))
     except (json.JSONDecodeError, TypeError):
@@ -112,6 +116,15 @@ def _supports_vision(token):
     return any(hint in model_name for hint in VISION_MODEL_HINTS)
 
 
+def _normalize_groq_model_name(model_name):
+    name = str(model_name or '').strip()
+    if name.lower() in {'', 'grok', 'grok-4.1', 'grok-4.1-fast'}:
+        return DEFAULT_GROQ_MODEL
+    if name.lower() in LEGACY_GROQ_VISION_MODELS:
+        return GROQ_VISION_MODEL
+    return name
+
+
 def _public_models():
     models = []
     for token in _active_chat_tokens():
@@ -124,20 +137,20 @@ def _public_models():
             provider_label = 'OpenRouter'
         elif provider == 'groq':
             provider_label = 'Groq'
-            if model_name.lower() in {'grok', 'grok-4.1', 'grok-4.1-fast'}:
-                model_name = DEFAULT_GROQ_MODEL
+            model_name = _normalize_groq_model_name(model_name)
         else:
             provider_label = 'xAI Grok'
         token_id = str(token.get('id', '')).strip()
         if not token_id:
             continue
+        display_name = model_name.removeprefix('openai/') if provider == 'groq' else model_name
         models.append({
             'id': token_id,
             'provider': provider,
             'model_name': model_name,
-            'name': f'{provider_label} · {model_name}',
-            'label': f'{provider_label} — {model_name}',
-            'is_vision': _supports_vision(token),
+            'name': f'{provider_label} · {display_name}',
+            'label': f'{provider_label} — {display_name}',
+            'is_vision': _supports_vision({'provider': provider, 'model_name': model_name}),
         })
 
     has_vision = any(m.get('is_vision') for m in models)
@@ -179,8 +192,8 @@ def _get_chat_token(token_id):
 def _get_media_token(token_id):
     selected_token = _get_chat_token(token_id)
     if selected_token and _supports_vision(selected_token):
-        if selected_token.get('provider') == 'groq' and selected_token.get('model_name') == 'qwen/qwen3.8-27b':
-            return {**selected_token, 'model_name': GROQ_VISION_MODEL}
+        if selected_token.get('provider') == 'groq':
+            return {**selected_token, 'model_name': _normalize_groq_model_name(selected_token.get('model_name'))}
         return selected_token
     if selected_token and selected_token.get('provider') == 'groq' and selected_token.get('api_key'):
         return {
@@ -191,8 +204,8 @@ def _get_media_token(token_id):
 
     for token in _active_chat_tokens():
         if _supports_vision(token):
-            if token.get('provider') == 'groq' and token.get('model_name') == 'qwen/qwen3.8-27b':
-                return {**token, 'model_name': GROQ_VISION_MODEL}
+            if token.get('provider') == 'groq':
+                return {**token, 'model_name': _normalize_groq_model_name(token.get('model_name'))}
             return token
         if token.get('provider') == 'groq' and token.get('api_key'):
             return {
@@ -242,14 +255,48 @@ def _gemini_parts(content):
     return parts
 
 
+def _resource_snapshot():
+    try:
+        process = psutil.Process(os.getpid())
+        cpu_times = process.cpu_times()
+        return time.monotonic(), cpu_times.user + cpu_times.system, process.memory_info().rss
+    except Exception:
+        return None
+
+
+def _resource_usage(snapshot):
+    if snapshot is None:
+        return None
+    try:
+        process = psutil.Process(os.getpid())
+        cpu_times = process.cpu_times()
+        elapsed = max(time.monotonic() - snapshot[0], 0.001)
+        cpu_seconds = max(cpu_times.user + cpu_times.system - snapshot[1], 0)
+        memory_bytes = process.memory_info().rss
+        memory_limit = psutil.virtual_memory().total
+        for path in ('/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes'):
+            if os.path.isfile(path):
+                with open(path, encoding='utf-8') as limit_file:
+                    value = limit_file.read().strip()
+                if value.isdigit() and 0 < int(value) < memory_limit:
+                    memory_limit = int(value)
+                break
+        return {
+            'cpu_percent': round(cpu_seconds / elapsed * 100, 1),
+            'cpu_seconds': round(cpu_seconds, 3),
+            'memory_mb': round(memory_bytes / (1024 * 1024), 1),
+            'memory_limit_mb': round(memory_limit / (1024 * 1024), 1),
+            'memory_percent': round(memory_bytes / memory_limit * 100, 1) if memory_limit else None,
+        }
+    except Exception:
+        return None
+
+
 def call_model(token, messages, max_tokens=1024):
     provider = token['provider']
     model_name = str(token.get('model_name', '')).strip()
     if provider == 'groq':
-        if model_name.lower() in {'', 'grok', 'grok-4.1', 'grok-4.1-fast'}:
-            model_name = DEFAULT_GROQ_MODEL
-        elif model_name.lower() == 'qwen/qwen3.8-27b':
-            model_name = GROQ_VISION_MODEL
+        model_name = _normalize_groq_model_name(model_name)
 
     if provider == 'google_gemini':
         model_name = model_name or 'gemini-2.5-flash'
@@ -302,7 +349,6 @@ def call_model(token, messages, max_tokens=1024):
 
 
 def get_recent_rtsp_context(limit=15):
-    """Đọc dữ liệu cảnh báo RTSP từ MySQL (hoặc RAM dự phòng) để Chatbot học."""
     summaries = []
     try:
         from app import RtspAlert
@@ -348,7 +394,6 @@ def resize_and_encode_frame(frame):
 
 
 def extract_video_frames(upload, suffix, client_id='guest'):
-    """Lưu video tạm vào static/temp theo chuẩn chat_<tên_phiên>_<số_phiên>.<ext> rồi xóa tự động."""
     temp_path = None
     try:
         _, temp_path = build_temp_filename('chat', client_id, suffix)
@@ -445,6 +490,7 @@ def chatbot_status():
 @chatbot_bp.route('/api/chatbot/chat', methods=['POST'])
 def handle_chat():
     try:
+        resource_start = _resource_snapshot()
         data = request.get_json(silent=True) or {}
         user_message = data.get('message')
         if not isinstance(user_message, str) or not user_message.strip():
@@ -467,6 +513,7 @@ def handle_chat():
         if error:
             payload, status = error
             return jsonify(payload), status
+        result['resource_usage'] = _resource_usage(resource_start)
         return jsonify(result)
     except Exception as exc:
         return jsonify({'success': False, 'response': f'Lỗi xử lý phía máy chủ: {str(exc)[:250]}'}), 500
@@ -475,6 +522,7 @@ def handle_chat():
 @chatbot_bp.route('/api/chatbot/analyze-media', methods=['POST'])
 def analyze_media():
     try:
+        resource_start = _resource_snapshot()
         upload = request.files.get('media')
         question = str(request.form.get('question', '')).strip()
         token = _get_media_token(str(request.form.get('model_id', '')))
@@ -527,6 +575,7 @@ def analyze_media():
             return jsonify(payload), status
         result['media_type'] = 'video' if is_video else 'image'
         result['frames_analyzed'] = len(data_urls)
+        result['resource_usage'] = _resource_usage(resource_start)
         return jsonify(result)
     except Exception as exc:
         return jsonify({'success': False, 'response': f'Lỗi phân tích tệp trên máy chủ: {str(exc)[:250]}'}), 500
