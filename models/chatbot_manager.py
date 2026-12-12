@@ -12,6 +12,7 @@ import psutil
 import requests
 from flask import Blueprint, current_app, jsonify, request, session
 from models.session_limiter import build_temp_filename, protect_temp_file, unprotect_temp_file
+from models.os_kernel_bridge import heavy_ai_semaphore
 
 chatbot_bp = Blueprint('chatbot_bp', __name__)
 
@@ -56,6 +57,11 @@ Nếu không đủ thông tin để kết luận nguy hiểm, ghi rõ giới h�
 
 def _get_setting(key, default=''):
     try:
+        from app import get_setting
+        return get_setting(key, default)
+    except Exception:
+        pass
+    try:
         db = current_app.extensions['sqlalchemy']
         settings_table = db.Model.metadata.tables['system_settings']
         value = db.session.execute(
@@ -67,6 +73,12 @@ def _get_setting(key, default=''):
 
 
 def _update_setting(key, value):
+    try:
+        from app import update_setting
+        update_setting(key, value)
+        return
+    except Exception:
+        pass
     try:
         db = current_app.extensions['sqlalchemy']
         settings_table = db.Model.metadata.tables['system_settings']
@@ -576,10 +588,13 @@ def analyze_media():
             instruction += f'\n\nCâu hỏi bổ sung của người dùng: {question[:1000]}'
         content = [{'type': 'text', 'text': instruction}]
         content.extend({'type': 'image_url', 'image_url': {'url': data_url}} for data_url in data_urls[:3])
-        result, error = call_model(token, [
-            {'role': 'system', 'content': DEFAULT_SYSTEM_PROMPT},
-            {'role': 'user', 'content': content},
-        ], max_tokens=1200)
+        with heavy_ai_semaphore.acquire_slot(timeout=15.0) as got_slot:
+            if not got_slot:
+                return jsonify({'success': False, 'response': 'Hệ thống AI đang quá tải tác vụ nặng, vui lòng thử lại sau vài giây.'}), 429
+            result, error = call_model(token, [
+                {'role': 'system', 'content': DEFAULT_SYSTEM_PROMPT},
+                {'role': 'user', 'content': content},
+            ], max_tokens=1200)
         if error:
             payload, status = error
             return jsonify(payload), status

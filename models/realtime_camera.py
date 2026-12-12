@@ -23,6 +23,11 @@ from models.session_limiter import (
     protect_temp_file,
     unprotect_temp_file,
 )
+from models.os_kernel_bridge import (
+    heavy_ai_semaphore,
+    shutdown_event,
+    register_shutdown_hook,
+)
 
 if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
@@ -372,16 +377,44 @@ def calculate_os_metrics(frame, buffer_bytes, recent_frames_count, latency_ms):
     }
 
 
+def _graceful_realtime_shutdown():
+    """Đánh thức các worker Realtime thoát sạch khi nhận SIGINT/SIGTERM."""
+    for _ in range(max(1, current_workers_count)):
+        try:
+            analysis_queue.put_nowait(None)
+        except queue.Full:
+            break
+
+
+register_shutdown_hook('realtime_workers', _graceful_realtime_shutdown)
+
+
 def ai_worker():
-    while True:
+    while not shutdown_event.is_set():
         client_id = None
         saved_temp_url = ''
+        got_task = False
         try:
-            task = analysis_queue.get()
+            try:
+                task = analysis_queue.get(timeout=1.0)
+            except queue.Empty:
+                continue
+            got_task = True
             if task is None:
                 break
             client_id, frame, recent_frames_count, saved_temp_url = task
-            analyze_frame_with_ai(client_id, frame, recent_frames_count, saved_temp_url)
+            with heavy_ai_semaphore.acquire_slot(timeout=20.0) as allowed:
+                if not allowed:
+                    push_log(client_id, {
+                        "timestamp": datetime.now().strftime("%H:%M:%S"),
+                        "status": "CẢNH BÁO",
+                        "behavior": "Giới hạn Semaphore",
+                        "description": "Hạn mức tác vụ AI nặng toàn hệ thống đang đầy, sẽ thử lại ở chu kỳ sau.",
+                        "image_path": saved_temp_url,
+                        "os_metrics": "OS Semaphore: Busy"
+                    })
+                else:
+                    analyze_frame_with_ai(client_id, frame, recent_frames_count, saved_temp_url)
         except Exception as e:
             print(f"[LOI LUONG AI NGAM] CRASH: {str(e).encode('ascii', 'ignore').decode('ascii')}")
             if client_id:
@@ -399,7 +432,8 @@ def ai_worker():
                     if client_id in clients:
                         clients[client_id]['is_analyzing'] = False
                         clients[client_id]['last_api_call_time'] = time.time()
-            analysis_queue.task_done()
+            if got_task:
+                analysis_queue.task_done()
 
 
 def analyze_frame_with_ai(client_id, frame, recent_frames_count, saved_temp_url):

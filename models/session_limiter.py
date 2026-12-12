@@ -417,6 +417,14 @@ class ModuleQueueManager:
         if cleanup_temp and client_id and is_auto_clean_enabled():
             cleanup_session_temp_files(self.module_name, client_id)
 
+    def sweep_expired(self) -> int:
+        """Được OS-Watchdog gọi định kỳ để chủ động thu hồi phiên hết hạn mà không cần chờ request mới."""
+        with self.cond:
+            before = len(self.active_clients) + len(self.waiting_queue)
+            self._cleanup_unlocked()
+            after = len(self.active_clients) + len(self.waiting_queue)
+            return max(0, before - after)
+
     def get_status(self, client_id: str = "") -> dict:
         with self.cond:
             self._cleanup_unlocked()

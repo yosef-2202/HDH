@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import os
+import io
 import sys
 import re
 import cv2
@@ -20,6 +21,7 @@ from models.session_limiter import (
     cleanup_source_temp_files,
     TEMP_FOLDER,
 )
+from models.os_kernel_bridge import heavy_ai_semaphore
 
 # ------------------------------------------------------------------------------
 # 1. KHỞI TẠO FLASK BLUEPRINT
@@ -376,8 +378,14 @@ def overlay_hud_banner(image_bgr, status, thread_name, processing_time_ms, res_i
     return output
 
 def _encode_image_to_base64(image_bgr):
+    """Mã hóa ảnh JPEG trực tiếp qua bộ đệm RAM io.BytesIO (tránh phát sinh Disk I/O trung gian)."""
     ret, buffer = cv2.imencode('.jpg', image_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-    return (f"data:image/jpeg;base64,{base64.b64encode(buffer).decode('utf-8')}", len(buffer)) if ret else ("", 0)
+    if not ret:
+        return "", 0
+    mem_buf = io.BytesIO(buffer.tobytes())
+    raw_bytes = mem_buf.getvalue()
+    mem_buf.close()
+    return f"data:image/jpeg;base64,{base64.b64encode(raw_bytes).decode('utf-8')}", len(raw_bytes)
 
 # ------------------------------------------------------------------------------
 # 8. CÁC API ENDPOINTS
@@ -418,8 +426,11 @@ def api_upload_image():
         image_bgr = decode_image_preserve_background(img_bytes)
         if image_bgr is None or image_bgr.size == 0: return jsonify({"success": False, "message": "Không giải mã được ảnh."}), 400
 
-        annotated_img, pose_meta = analyze_pose_and_draw(image_bgr)
-        ai_status, ai_desc, model_used, used_key = call_vision_ai(image_bgr)
+        with heavy_ai_semaphore.acquire_slot(timeout=15.0) as got_slot:
+            if not got_slot:
+                return jsonify({"success": False, "message": "Hệ thống đang đạt hạn mức tác vụ AI nặng (OS Semaphore), vui lòng thử lại sau vài giây."}), 429
+            annotated_img, pose_meta = analyze_pose_and_draw(image_bgr)
+            ai_status, ai_desc, model_used, used_key = call_vision_ai(image_bgr)
 
         if not ai_desc:
             return jsonify({"success": False, "message": "API Key của bạn đã bị từ chối hoặc hết tài khoản. Hãy xem log terminal để biết nguyên nhân từ OpenRouter."}), 503
@@ -439,7 +450,9 @@ def api_upload_image():
             "processing_time_ms": total_time_ms, "thread_name": thread_name,
             "api_key_used": ThreadSafeKeyManager.mask_key(used_key), "model_used": model_used,
             "active_concurrent_workers": max(1, img_limiter.get_status(client_id).get("active_count", 1)),
-            "semaphore_limit": MAX_CONCURRENT_IMAGE_JOBS, **res_metrics
+            "semaphore_limit": MAX_CONCURRENT_IMAGE_JOBS,
+            "global_ai_semaphore": heavy_ai_semaphore.get_stats(),
+            **res_metrics
         }
 
         # Định dạng múi giờ Việt Nam GMT+7

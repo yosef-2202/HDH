@@ -26,6 +26,11 @@ from models.session_limiter import (
     is_file_protected,
     sanitize_id,
 )
+from models.os_kernel_bridge import (
+    heavy_ai_semaphore,
+    shutdown_event,
+    register_shutdown_hook,
+)
 
 if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
@@ -313,15 +318,39 @@ def start_workers_if_needed():
             workers_started = True
 
 
-def ai_worker():
-    while True:
-        cid = None
+def _graceful_rtsp_shutdown():
+    """Dừng an toàn tất cả luồng RTSP và gửi tín hiệu thoát tới bể Worker khi nhận SIGINT/SIGTERM."""
+    with clients_lock:
+        for c_data in clients.values():
+            c_data['stop_requested'] = True
+    for _ in range(max(1, current_workers_count)):
         try:
-            task = analysis_queue.get()
+            analysis_queue.put_nowait(None)
+        except queue.Full:
+            break
+
+
+register_shutdown_hook('rtsp_workers_and_streams', _graceful_rtsp_shutdown)
+
+
+def ai_worker():
+    while not shutdown_event.is_set():
+        cid = None
+        got_task = False
+        try:
+            try:
+                task = analysis_queue.get(timeout=1.0)
+            except queue.Empty:
+                continue
+            got_task = True
             if task is None:
                 break
             cid, frame, recent_frames, alert_id = task
-            analyze_frame_with_ai(cid, frame, recent_frames, alert_id)
+            with heavy_ai_semaphore.acquire_slot(timeout=20.0) as allowed:
+                if not allowed:
+                    push_log(cid, f"[{datetime.now().strftime('%H:%M:%S')}] [OS-SEMAPHORE] Hệ thống đang đầy hạn mức tác vụ AI nặng, bỏ qua khung hình.")
+                else:
+                    analyze_frame_with_ai(cid, frame, recent_frames, alert_id)
         except Exception as e:
             print(f"[RTSP Worker Error] {e}")
         finally:
@@ -330,7 +359,8 @@ def ai_worker():
                     if cid in clients:
                         clients[cid]['is_analyzing'] = False
                         clients[cid]['last_api_call_time'] = time.time()
-            analysis_queue.task_done()
+            if got_task:
+                analysis_queue.task_done()
 
 
 def record_short_clip(frame_list, alert_id) -> str:
@@ -645,7 +675,7 @@ def generate_frames(rtsp_url, client_id):
     api_cooldown = 5
 
     try:
-        while True:
+        while not shutdown_event.is_set():
             slot_check = get_limiter('rtsp').try_acquire_stream(cid)
             if not slot_check.get("allowed"):
                 break

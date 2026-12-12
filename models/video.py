@@ -22,6 +22,7 @@ from models.session_limiter import (
     is_auto_clean_enabled,
     TEMP_FOLDER,
 )
+from models.os_kernel_bridge import heavy_ai_semaphore, shutdown_event
 
 video_bp = Blueprint('video_bp', __name__)
 
@@ -549,7 +550,7 @@ def _bg_analyze(session_id: str, video_path: str, orig_name: str, client_id: str
         frame_idx = 0
         file_kb = round(os.path.getsize(video_path) / 1024, 1) if os.path.exists(video_path) else 0
 
-        while True:
+        while not shutdown_event.is_set():
             ok, frame = cap.read()
             if not ok or frame is None:
                 break
@@ -640,7 +641,13 @@ def _bg_analyze(session_id: str, video_path: str, orig_name: str, client_id: str
                 'stage_text': f'Grok AI đang phân tích khung hình {idx}/{total_samples} (mốc {ts})...'
             })
 
-            raw_text, err = _analyze_single_frame_with_grok(s['frame'], ts)
+            if shutdown_event.is_set():
+                break
+            with heavy_ai_semaphore.acquire_slot(timeout=25.0) as allowed:
+                if not allowed:
+                    raw_text, err = None, "Hệ thống đang đầy hạn mức tác vụ AI nặng (OS Semaphore)"
+                else:
+                    raw_text, err = _analyze_single_frame_with_grok(s['frame'], ts)
             if raw_text:
                 sc, behavior_label, clean_desc = clean_ai_response_and_extract_status(raw_text)
                 _push_q(session_id, {

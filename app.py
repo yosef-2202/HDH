@@ -1,6 +1,6 @@
 from flask import Flask, render_template, request, jsonify, session, redirect, url_for
 from flask_sqlalchemy import SQLAlchemy
-from sqlalchemy import event
+from sqlalchemy import event, text
 from sqlalchemy.engine import Engine
 from werkzeug.middleware.proxy_fix import ProxyFix
 from datetime import datetime
@@ -11,6 +11,15 @@ import json
 import psutil
 import os
 import sys
+
+from models.os_kernel_bridge import (
+    os_bridge_bp,
+    settings_rwlock,
+    install_os_signal_handlers,
+    register_shutdown_hook,
+    start_os_watchdog,
+    collect_os_diagnostics,
+)
 
 app = Flask(__name__)
 app.secret_key = os.environ.get('FLASK_SECRET_KEY', 'hdh_secret_key_2026')
@@ -41,6 +50,7 @@ else:
 
 db = SQLAlchemy(app)
 _db_write_lock = threading.Lock()
+_settings_cache = {}  # Write-through In-Memory Cache bảo vệ bởi ReadWriteLock (settings_rwlock)
 
 
 @event.listens_for(Engine, 'connect')
@@ -90,9 +100,18 @@ class RtspAlert(db.Model):
     created_at = db.Column(db.DateTime, default=datetime.now, index=True)
 
 def get_setting(key, default=''):
+    """Đọc cấu hình O(1) từ bộ đệm RAM qua ReadWriteLock (nhiều Reader đọc song song, giảm Disk I/O)."""
+    with settings_rwlock.read_lock():
+        if key in _settings_cache:
+            val = _settings_cache[key]
+            return val if val is not None else default
     try:
         record = SystemSettings.query.filter_by(setting_key=key).first()
-        return record.setting_value if (record and record.setting_value is not None) else default
+        if record and record.setting_value is not None:
+            with settings_rwlock.write_lock():
+                _settings_cache[key] = record.setting_value
+            return record.setting_value
+        return default
     except Exception:
         try:
             db.session.rollback()
@@ -101,17 +120,21 @@ def get_setting(key, default=''):
         return default
 
 def update_setting(key, value):
-    with _db_write_lock:
-        try:
-            record = SystemSettings.query.filter_by(setting_key=key).first()
-            if record:
-                record.setting_value = str(value)
-            else:
-                db.session.add(SystemSettings(setting_key=key, setting_value=str(value)))
-            db.session.commit()
-        except Exception:
-            db.session.rollback()
-            raise
+    """Ghi xuyên qua (Write-through) xuống SQLite và cập nhật cache dưới khóa độc quyền Writer."""
+    str_val = str(value)
+    with settings_rwlock.write_lock():
+        with _db_write_lock:
+            try:
+                record = SystemSettings.query.filter_by(setting_key=key).first()
+                if record:
+                    record.setting_value = str_val
+                else:
+                    db.session.add(SystemSettings(setting_key=key, setting_value=str_val))
+                db.session.commit()
+                _settings_cache[key] = str_val
+            except Exception:
+                db.session.rollback()
+                raise
 
 
 def _load_local_config_keys():
@@ -186,6 +209,12 @@ with app.app_context():
             db.session.add(SystemSettings(setting_key=key, setting_value=value))
     db.session.commit()
 
+    # Nạp sẵn toàn bộ cấu hình vào RAM Cache dưới RWLock để phục vụ đọc O(1)
+    with settings_rwlock.write_lock():
+        for rec in SystemSettings.query.all():
+            if rec.setting_value is not None:
+                _settings_cache[rec.setting_key] = rec.setting_value
+
 @app.context_processor
 def inject_config():
     return dict(config={
@@ -210,6 +239,25 @@ app.register_blueprint(chatbot_bp)
 app.register_blueprint(image_bp)
 app.register_blueprint(video_bp)
 app.register_blueprint(limiter_bp)
+app.register_blueprint(os_bridge_bp)
+
+
+def _graceful_db_checkpoint():
+    """Flush SQLite WAL về tệp .db chính và đóng phiên làm việc sạch sẽ khi nhận SIGINT/SIGTERM."""
+    try:
+        with app.app_context():
+            if database_url.startswith('sqlite'):
+                db.session.execute(text('PRAGMA wal_checkpoint(TRUNCATE)'))
+                db.session.commit()
+            db.session.remove()
+            db.engine.dispose()
+    except Exception:
+        pass
+
+
+register_shutdown_hook('sqlite_wal_checkpoint', _graceful_db_checkpoint)
+install_os_signal_handlers()
+start_os_watchdog(interval_sec=15.0)
 
 def _record_visit_if_new():
     """Tăng bộ đếm Tổng lượt truy cập và Truy cập hôm nay khi có phiên mới."""
@@ -512,7 +560,8 @@ def api_stats():
         "total_active_sessions": total_active_sessions,
         "total_waiting_sessions": total_waiting_sessions,
         "module_sessions": module_sessions,
-        "total_ai_alerts": total_ai_alerts
+        "total_ai_alerts": total_ai_alerts,
+        "os_kernel": collect_os_diagnostics(compact=True)
     })
 
 @app.route('/api/config', methods=['GET', 'POST'])
